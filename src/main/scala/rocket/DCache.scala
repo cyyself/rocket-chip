@@ -12,7 +12,7 @@ import freechips.rocketchip.amba.AMBAProt
 import freechips.rocketchip.diplomacy.{BufferParams}
 import freechips.rocketchip.prci.{ClockCrossingType, RationalCrossing, SynchronousCrossing, AsynchronousCrossing, CreditedCrossing}
 import freechips.rocketchip.tile.{CoreBundle, LookupByHartId}
-import freechips.rocketchip.tilelink.{TLFIFOFixer,ClientMetadata, TLBundleA, TLAtomics, TLBundleB, TLPermissions}
+import freechips.rocketchip.tilelink.{TLFIFOFixer,ClientMetadata, TLBundleA, TLAtomics, TLBundleB, TLPermissions, CHIDirtyGrantRequired, CHIDirtyKey, ClientStates}
 import freechips.rocketchip.tilelink.TLMessages.{AccessAck, HintAck, AccessAckData, Grant, GrantData, ReleaseAck}
 import freechips.rocketchip.util.{CanHaveErrors, ClockGate, IdentityCode, ReplacementPolicy, DescribedSRAM, property}
 
@@ -741,7 +741,17 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
   metaArb.io.in(3).bits.way_en := refill_way
   metaArb.io.in(3).bits.idx := s2_vaddr(idxMSB, idxLSB)
   metaArb.io.in(3).bits.addr := Cat(io.cpu.req.bits.addr >> untagBits, s2_vaddr(idxMSB, 0))
-  metaArb.io.in(3).bits.data := tECC.encode(L1Metadata(s2_req.addr >> tagLSB, s2_hit_state.onGrant(s2_req.cmd, tl_out.d.bits.param)).asUInt)
+  // A Grant may carry dirty data (CHI UD_PD from a TL-to-CHI bridge). Install the
+  // line as Dirty so that it is written back on eviction instead of dropped.
+  if (p(CHIDirtyGrantRequired)) {
+    require(edge.bundle.responseFields.exists(_.key == CHIDirtyKey),
+      "CHIDirtyGrantRequired is set but the D$ D channel has no chi_dirty field")
+  }
+  val grantDirty = tl_out.d.bits.user.lift(CHIDirtyKey).getOrElse(false.B)
+  val grantCohBase = s2_hit_state.onGrant(s2_req.cmd, tl_out.d.bits.param)
+  val grantCoh = WireInit(grantCohBase)
+  when (grantDirty && grantCohBase.state === ClientStates.Trunk) { grantCoh.state := ClientStates.Dirty }
+  metaArb.io.in(3).bits.data := tECC.encode(L1Metadata(s2_req.addr >> tagLSB, grantCoh).asUInt)
 
   if (!cacheParams.separateUncachedResp) {
     // don't accept uncached grants if there's a structural hazard on s2_data...

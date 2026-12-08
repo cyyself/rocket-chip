@@ -356,6 +356,10 @@ object emulator extends Cross[Emulator](
   ("freechips.rocketchip.system.TestHarness", "freechips.rocketchip.system.WithJtagDTMSystem_freechips.rocketchip.system.WithDebugSBASystem_freechips.rocketchip.system.DefaultRV32Config"),
   ("freechips.rocketchip.system.TestHarness", "freechips.rocketchip.system.WithJtagDTMSystem_freechips.rocketchip.system.DefaultConfig"),
   ("freechips.rocketchip.system.TestHarness", "freechips.rocketchip.system.WithJtagDTMSystem_freechips.rocketchip.system.DefaultRV32Config"),
+  // CHI. Only the generator and the mfccompiler: for the simulation, see chi-sim
+  ("freechips.rocketchip.system.CHIHarness", "freechips.rocketchip.system.CHISingleCoreConfig"),
+  ("freechips.rocketchip.system.CHIHarness", "freechips.rocketchip.system.CHIDualCoreConfig"),
+  ("freechips.rocketchip.system.CHIHarness", "freechips.rocketchip.system.CHIQuadCoreConfig"),
   // Miscellaneous
   ("freechips.rocketchip.system.TestHarness", "freechips.rocketchip.system.DefaultSmallConfig"),
   ("freechips.rocketchip.system.TestHarness", "freechips.rocketchip.system.DualBankConfig"),

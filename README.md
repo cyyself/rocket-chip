@@ -122,6 +122,7 @@ Here is a brief description of what can be found in each package:
 
 * **amba**
 This RTL package uses diplomacy to generate bus implementations of AMBA protocols, including AXI4, AHB-lite, and APB.
+It also has CHI: see [docs/src/chi.md](docs/src/chi.md).
 * **config**
 This utility package provides Scala interfaces for configuring a generator via a dynamically-scoped
 parameterization library.

@@ -247,7 +247,10 @@ object TLXbar
       }
 
       if (connectDOI(o).exists(x=>x)) {
-        out(o).d.squeezeAll :<>= io_out(o).d.squeezeAll
+        // Managers may not drive every response field of the union (e.g. chi_dirty): give every field its
+        // declared default (chi_dirty = false) and let the manager's own fields override it.
+        (out(o).d.bits.user.fields zip out(o).d.bits.user.elements.values).foreach { case (f, d) => f.setDataDefault(d) }
+        out(o).d.squeezeAll.waiveAll :<>= io_out(o).d.squeezeAll.waiveAll
         out(o).d.bits.sink := io_out(o).d.bits.sink | r.start.U
       } else {
         out(o).d := DontCare

@@ -708,6 +708,10 @@ class NonBlockingDCache(staticIdForMetadataUseOnly: Int)(implicit p: Parameters)
 }
 
 class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule(outer) {
+  // The non-blocking D$ does not implement chi_dirty (a Grant toT that must be installed Dirty);
+  // it would drop the only up-to-date copy of a line. Only the blocking DCache (nMSHRs = 0) handles it.
+  require(tl_out.d.bits.user.lift(CHIDirtyKey).isEmpty,
+    "NonBlockingDCache does not support CHIDirtyKey (chi_dirty): use nMSHRs = 0 with a CHI coherence manager")
 
   require(isPow2(nWays)) // TODO: relax this
   require(dataScratchpadSize == 0)

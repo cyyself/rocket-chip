@@ -13,7 +13,7 @@ import org.chipsalliance.diplomacy.lazymodule._
 import freechips.rocketchip.amba.AMBAProtField
 import freechips.rocketchip.diplomacy.{IdRange, TransferSizes, RegionType}
 import freechips.rocketchip.tile.{L1CacheParams, HasL1CacheParameters, HasCoreParameters, CoreBundle, HasNonDiplomaticTileParameters, BaseTile, HasTileParameters}
-import freechips.rocketchip.tilelink.{TLMasterParameters, TLClientNode, TLMasterPortParameters, TLEdgeOut, TLWidthWidget, TLFIFOFixer, ClientMetadata}
+import freechips.rocketchip.tilelink.{TLMasterParameters, TLClientNode, TLMasterPortParameters, TLEdgeOut, TLWidthWidget, TLFIFOFixer, ClientMetadata, CHIDirtyKey}
 import freechips.rocketchip.util.{Code, RandomReplacement, ParameterizedBundle}
 
 import freechips.rocketchip.util.{BooleanToAugmentedBoolean, IntToAugmentedInt}
@@ -215,7 +215,8 @@ abstract class HellaCache(tileId: Int)(implicit p: Parameters) extends LazyModul
   val node = TLClientNode(Seq(TLMasterPortParameters.v1(
     clients = cacheClientParameters ++ mmioClientParameters,
     minLatency = 1,
-    requestFields = tileParams.core.useVM.option(Seq()).getOrElse(Seq(AMBAProtField())))))
+    requestFields = tileParams.core.useVM.option(Seq()).getOrElse(Seq(AMBAProtField())),
+    responseKeys = Seq(CHIDirtyKey))))
 
   val hartIdSinkNodeOpt = cfg.scratch.map(_ => BundleBridgeSink[UInt]())
   val mmioAddressPrefixSinkNodeOpt = cfg.scratch.map(_ => BundleBridgeSink[UInt]())

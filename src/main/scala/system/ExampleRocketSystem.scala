@@ -11,6 +11,7 @@ import freechips.rocketchip.util.DontTouch
 class ExampleRocketSystem(implicit p: Parameters) extends RocketSubsystem
     with HasAsyncExtInterrupts
     with CanHaveMasterAXI4MemPort
+    with CanHaveCHIPorts
     with CanHaveMasterAXI4MMIOPort
     with CanHaveSlaveAXI4Port
 {
