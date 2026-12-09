@@ -22,6 +22,7 @@ struct Channel {
   uint8_t *flitv, *lcrdv;
   void *flit;
   size_t bytes;
+  uint8_t *flitpend;
 };
 struct Port {
   Channel txreq, txrsp, txdat, rxsnp, rxrsp, rxdat;
@@ -37,6 +38,7 @@ class HomeNode {
     int broadcast = 30;  // % of transactions that snoop also RNs that have no copy
     int send = 70;       // % of cycles in which a flit that is ready to be sent is sent
     int latency = 40;    // at most this many cycles of memory latency
+    int errors = 0;      // 1: reads of [base + 0xd00_0000, +1 MiB) get NDERR, of the next MiB DERR (chi-sim/sw/errtest.c)
     bool fifo = false;   // start requests strictly in order of arrival
     uint64_t timeout = 200000;
   } opt;
@@ -47,8 +49,10 @@ class HomeNode {
   HomeNode(std::vector<Port> ports, uint64_t base, uint64_t size, Options o)
       : opt(o), mem(size), base(base), rng(o.seed), hn(ports.size()) {
     for (auto &p : ports) rns.emplace_back(p);
-    for (auto &rn : rns)
+    for (auto &rn : rns) {
       for (auto *c : {&rn.req, &rn.rsp, &rn.dat}) c->limit = 1 + rnd(15);
+      rn.coDelay = 30 + rnd(200);
+    }
   }
 
   // Before the clock edge: look at the RN-Fs' outputs
@@ -57,6 +61,11 @@ class HomeNode {
       rn.txReq = *rn.p.txlinkactivereq;
       rn.rxAck = *rn.p.rxlinkactiveack;
       rn.sysco = *rn.p.syscoreq;
+      int k = 0;
+      for (auto *c : {&rn.p.txreq, &rn.p.txrsp, &rn.p.txdat}) {
+        if (*c->flitv && !rn.pend[k]) fail("RN%d: flit without FLITPEND in the cycle before", idx(rn));
+        rn.pend[k++] = *c->flitpend;
+      }
       receive(rn.req, rn.p.txreq, REQ::op);
       receive(rn.rsp, rn.p.txrsp, RSP::op);
       receive(rn.dat, rn.p.txdat, DAT::op);
@@ -77,20 +86,29 @@ class HomeNode {
       Txn &t = it->second;
       advance(it->first, t);
       if (!t.done && cycle - t.since > opt.timeout) { fail("transaction %02x is stuck", it->first); t.since = cycle; }
-      it = t.done ? (busy.erase(t.addr), txns.erase(it)) : std::next(it);
+      if (t.done) {
+        auto b = busy.find(t.addr);
+        if (b != busy.end() && b->second == it->first) busy.erase(b);   // a snoop of another line has no lock
+        it = txns.erase(it);
+      } else ++it;
     }
     for (auto &rn : rns) {
       *rn.p.txlinkactiveack = rn.txReq;
       *rn.p.rxlinkactivereq = cycle > 10;
       *rn.p.rxsactive = 1;
-      *rn.p.syscoack = rn.sysco && cycle > 30;
+      *rn.p.syscoack = rn.sysco && cycle > rn.coDelay;
+      rn.coherent |= *rn.p.syscoack;
       for (auto [i, c] : {std::pair{&rn.req, &rn.p.txreq}, {&rn.rsp, &rn.p.txrsp}, {&rn.dat, &rn.p.txdat}}) {
         bool give = rn.txReq && rn.txAck && i->credits + (int)i->q.size() < i->limit && chance(opt.send);
         *c->lcrdv = give;
         i->credits += give;
       }
       bool run = rn.rxReq && rn.rxAck;
-      for (auto [o, c] : {std::pair{&rn.osnp, &rn.p.rxsnp}, {&rn.orsp, &rn.p.rxrsp}, {&rn.odat, &rn.p.rxdat}}) send(*o, *c, run);
+      int k = 0;
+      for (auto [o, c] : {std::pair{&rn.osnp, &rn.p.rxsnp}, {&rn.orsp, &rn.p.rxrsp}, {&rn.odat, &rn.p.rxdat}}) {
+        *c->flitpend = 1;
+        send(idx(rn), k++, *o, *c, run);
+      }
       rn.txAck = rn.txReq;
       rn.rxReq = cycle > 10;
     }
@@ -108,8 +126,10 @@ class HomeNode {
     Port p;
     In req, rsp, dat;
     Out osnp, orsp, odat;
-    bool txReq = false, txAck = false, rxReq = false, rxAck = false, sysco = false;
-    int pcrd[16] = {};                   // protocol credits granted and not used
+    bool txReq = false, txAck = false, rxReq = false, rxAck = false, sysco = false, coherent = false, pend[3] = {};
+    uint64_t coDelay = 30;               // SYSCOACK after this cycle
+    int pcrd[16] = {};                   // protocol credits delivered and not used
+    int owed[16] = {};                   // RetryAcks delivered and not answered with a retry or PCrdReturn
     std::map<int, int> inFlight;         // TxnIDs in use -> opcode
     RN(const Port &p) : p(p) {}
   };
@@ -119,9 +139,15 @@ class HomeNode {
     int rn = -1, txn = 0, op = 0;        // rn < 0: a snoop of the home node's own
     uint64_t addr = 0, since = 0, ready = 0;
     State state = SNOOP;
-    bool done = false, dirty = false;
+    bool done = false, dirty = false, corrupt = false;  // corrupt: the dirty data came with DERR
+    bool nsSnoop = false;                // NS of the snoop
+    bool foreign = false;                // a snoop of a line that the RN-Fs never asked for (Non-secure, or another address)
+    bool rspSent = false;                // CompDBIDResp delivered
+    int delivered = 0;                   // CompData beats delivered
     int snpOp = 0, ccid = 0;             // ccid: Addr[5:4] of the snoop
     std::map<int, int> wait;             // snooped RN -> data beats received
+    std::map<int, bool> ret;             // snooped RN -> RetToSrc
+    std::map<int, int> datResp;          // snooped RN -> Resp of its first SnpRespData beat
     int beats = 0;
     uint8_t data[64];
   };
@@ -138,6 +164,22 @@ class HomeNode {
   std::unordered_map<uint64_t, int> busy;
   std::unordered_map<uint64_t, Line> lines;
   std::deque<uint64_t> recent;
+  std::unordered_map<uint64_t, bool> fixed;   // lines of the DERR region that were written with good data
+
+  // opt.errors: the error that a read of the line gets
+  int readError(uint64_t a) {
+    if (!opt.errors) return 0;
+    uint64_t o = a - base;
+    if (o >= 0xd000000 && o < 0xd100000) return 3;                      // NDERR
+    if (o >= 0xd100000 && o < 0xd200000 && !fixed[a]) return 2;          // DERR
+    return 0;
+  }
+  // New data for the line, with or without DERR
+  void written(uint64_t a, bool corrupt) {
+    if (corrupt && !(opt.errors && a - base >= 0xd100000 && a - base < 0xd200000))
+      fail("DERR for line %lx, which was never read with an error", a);
+    else if (opt.errors) fixed[a] = !corrupt;
+  }
 
   uint64_t rnd(uint64_t n) { return rng() % n; }
   bool chance(int percent) { return (int)rnd(100) < percent; }
@@ -169,7 +211,7 @@ class HomeNode {
     memcpy(f.w, c.flit, c.bytes);
     if (f.get(op)) in.q.push_back(f);
   }
-  void send(Out &o, const Channel &c, bool run) {
+  void send(int rn, int kind, Out &o, const Channel &c, bool run) {
     *c.flitv = 0;
     if (!run || !o.credits || o.q.empty() || !chance(opt.send)) return;
     size_t i = chance(25) ? rnd(o.q.size()) : 0;   // any order is allowed
@@ -177,7 +219,25 @@ class HomeNode {
     memcpy(c.flit, o.q[i].second.w, c.bytes);
     *c.flitv = 1;
     o.credits--;
+    delivered(rn, kind, o.q[i].second);
     o.q.erase(o.q.begin() + i);
+  }
+  // What the RN-F may do once it has a message: the checks go by what was sent, not by what is still queued
+  void delivered(int i, int kind, const Flit &f) {
+    RN &rn = rns[i];
+    if (kind == 1) {
+      int op = f.get(RSP::op), type = f.get(RSP::pCrdType);
+      if (op == RSP::RetryAck) rn.owed[type]++;
+      if (op == RSP::PCrdGrant) rn.pcrd[type]++;
+      if (op == RSP::Comp || op == RSP::CompDBIDResp) {
+        rn.inFlight.erase(f.get(RSP::txn));
+        auto it = txns.find(f.get(RSP::dbid));
+        if (it != txns.end()) it->second.rspSent = true;
+      }
+    } else if (kind == 2) {
+      auto it = txns.find(f.get(DAT::dbid));
+      if (it != txns.end() && (it->second.delivered |= 1 << (f.get(DAT::dataid) / 2)) == 3) rn.inFlight.erase(f.get(DAT::txn));
+    }
   }
 
   void sendRsp(int rn, int op, int txn, int dbid, int pCrdType = 0, int delay = 0) {
@@ -198,6 +258,8 @@ class HomeNode {
     uint64_t addr = f.get(REQ::addr);
     bool retryable = f.get(REQ::allowRetry);
     if ((int)f.get(REQ::src) != i || (int)f.get(REQ::tgt) != hn) fail("RN%d: REQ SrcID/TgtID", i);
+    if (!rn.coherent) fail("RN%d: REQ before SYSCOACK", i);
+    if (!retryable && --rn.owed[type] < 0) fail("RN%d: AllowRetry = 0 or PCrdReturn, but no RetryAck of type %d", i, type);
     if (!retryable && --rn.pcrd[type] < 0) fail("RN%d: protocol credit of type %d used but not granted", i, type);
     if (op == REQ::PCrdReturn) { stats["REQ PCrdReturn"]++; return; }
     bool read = op == REQ::ReadNotSharedDirty || op == REQ::ReadUnique;
@@ -211,7 +273,6 @@ class HomeNode {
     if (retryable && chance(opt.retry)) {
       // the PCrdGrant may come before the RetryAck, or much later
       int t = rnd(16);
-      rn.pcrd[t]++;
       stats["RetryAck"]++;
       sendRsp(i, RSP::RetryAck, txn, 0, t, rnd(20));
       sendRsp(i, RSP::PCrdGrant, 0, 0, t, rnd(100));
@@ -228,7 +289,7 @@ class HomeNode {
     if (it == txns.end()) { fail("RN%d: RSP opcode %x, unknown TxnID %02x", i, op, id); return; }
     Txn &t = it->second;
     if (op == RSP::CompAck) {
-      if (t.state != WAIT_ACK || t.rn != i) fail("RN%d: unexpected CompAck", i);
+      if (t.state != WAIT_ACK || t.rn != i || t.delivered != 3) fail("RN%d: unexpected CompAck", i);
       t.done = true;
     } else if (op == RSP::SnpResp) {
       snoopResponse(i, t, f.get(RSP::resp), false);
@@ -238,7 +299,9 @@ class HomeNode {
   void onDat(RN &rn, const Flit &f) {
     int i = idx(rn), op = f.get(DAT::op), id = f.get(DAT::txn), beat = f.get(DAT::dataid) / 2, resp = f.get(DAT::resp);
     if ((int)f.get(DAT::src) != i || (int)f.get(DAT::tgt) != hn) fail("RN%d: DAT SrcID/TgtID", i);
-    if (f.get(DAT::homeNID) || f.get(DAT::dbid) || (f.get(DAT::dataid) & 1)) fail("RN%d: DAT opcode %x has a wrong field", i, op);
+    if (f.get(DAT::homeNID) || f.get(DAT::dbid) || (f.get(DAT::dataid) & 1) || (f.get(DAT::respErr) & 1))
+      fail("RN%d: DAT opcode %x has a wrong field", i, op);
+    bool derr = f.get(DAT::respErr) == 2;
     auto it = txns.find(id);
     if (it == txns.end()) { fail("RN%d: DAT opcode %x, unknown TxnID %02x", i, op, id); return; }
     Txn &t = it->second;
@@ -247,22 +310,30 @@ class HomeNode {
     uint32_t be = f.get(DAT::be);
     if ((int)f.get(DAT::ccid) != (op == DAT::SnpRespData ? t.ccid : 0)) fail("RN%d: DAT opcode %x has a wrong CCID", i, op);
     if (op == DAT::SnpRespData) {
-      if (t.state != SNOOP || !t.wait.count(i)) { fail("RN%d: unexpected SnpRespData", i); return; }
+      if (t.state != SNOOP || !t.wait.count(i) || t.foreign) { fail("RN%d: unexpected SnpRespData", i); return; }
       if (be != ~0u) fail("RN%d: SnpRespData byte enables", i);
+      if (t.wait[i] == 0) t.datResp[i] = resp;
+      else if (t.datResp[i] != resp) fail("RN%d: SnpRespData beats with Resp %d and %d", i, t.datResp[i], resp);
+      if (derr && !(resp & Resp::PD)) fail("RN%d: DERR in clean SnpRespData", i);
+      t.corrupt |= derr;
       if (resp & Resp::PD) memcpy(t.data + 32 * beat, d, 32);
       else if (memcmp(at(t.addr) + 32 * beat, d, 32)) fail("RN%d: clean data of line %lx differs from memory", i, t.addr);
       if (t.wait[i] & (1 << beat)) fail("RN%d: SnpRespData beat %d twice", i, beat);
       if ((t.wait[i] |= 1 << beat) == 3) snoopResponse(i, t, resp, true);
     } else if (op == DAT::CopyBackWrData) {
-      if (t.state != WAIT_DATA || t.rn != i) { fail("RN%d: unexpected CopyBackWrData", i); return; }
+      if (t.state != WAIT_DATA || t.rn != i || !t.rspSent) { fail("RN%d: unexpected CopyBackWrData", i); return; }
       bool owned = lines[t.addr].st[i] == U;
       if (resp != (owned ? Resp::UD_PD : Resp::I) || be != (owned ? ~0u : 0))
         fail("RN%d: CopyBackWrData Resp %d, BE %08x for line %lx, which it %s", i, resp, be, t.addr, owned ? "owns" : "does not own");
       if (t.beats & (1 << beat)) fail("RN%d: CopyBackWrData beat %d twice", i, beat);
+      if (!owned) for (int k = 0; k < 32; k++) if (d[k]) { fail("RN%d: CopyBackWrData_I with data", i); break; }
+      if (!owned && derr) fail("RN%d: CopyBackWrData_I with DERR", i);
+      t.corrupt |= derr;
       memcpy(t.data + 32 * beat, d, 32);
       if ((t.beats |= 1 << beat) != 3) return;
       if (owned) {
         memcpy(at(t.addr), t.data, 64);
+        written(t.addr, t.corrupt);
         Line &l = lines[t.addr];
         l.st[i] = I;
         l.dirty = -1;
@@ -273,16 +344,24 @@ class HomeNode {
 
   void snoopResponse(int i, Txn &t, int resp, bool withData) {
     if (t.state != SNOOP || !t.wait.count(i)) { fail("RN%d: unexpected SnpResp", i); return; }
+    if (t.foreign) {
+      if (resp != Resp::I || withData) fail("RN%d: Resp %d to a snoop of a line that it never asked for", i, resp);
+      stats["SnpResp_I to a snoop of another line"]++;
+      t.wait.erase(i);
+      return;
+    }
     Line &l = lines[t.addr];
     int st = resp & 3, was = l.st[i];
     bool pd = resp & Resp::PD;
     bool toN = t.snpOp == SNP::SnpUnique || t.snpOp == SNP::SnpCleanInvalid;
-    if (st == Resp::SD || (toN && st != Resp::I) || (st == Resp::UC && t.snpOp != SNP::SnpCleanShared))
+    if (st == Resp::SD || (toN && st != Resp::I) || (st == Resp::UC && t.snpOp != SNP::SnpCleanShared && t.snpOp != SNP::SnpOnce))
       fail("RN%d: Resp %d to snoop %x", i, resp, t.snpOp);
     if (st > (was == U ? Resp::UC : was == S ? Resp::SC : Resp::I) || (pd && was != U) || (withData && was == I))
       fail("RN%d: Resp %d %s data for line %lx, held as %c", i, resp, withData ? "with" : "without", t.addr, "ISU"[was]);
     if (l.dirty == i && !pd) fail("RN%d: lost the dirty data of line %lx", i, t.addr);
     if (pd != withData && pd) fail("RN%d: SnpResp with PassDirty", i);
+    // RetToSrc: a copy that the RN-F keeps has to come with its data (it may give up the copy instead)
+    if (t.ret[i] && was != I && st != Resp::I && !withData) fail("RN%d: kept line %lx without returning it, with RetToSrc", i, t.addr);
     stats[std::string("SnpResp") + (withData ? "Data_" : "_") + (st == Resp::I ? "I" : st == Resp::SC ? "SC" : "UC") + (pd ? "_PD" : "")]++;
     l.st[i] = st == Resp::I ? I : st == Resp::SC ? S : U;
     if (pd) { t.dirty = true; l.dirty = -1; }
@@ -323,13 +402,11 @@ class HomeNode {
       case REQ::WriteBackFull:
         if (mine == S) fail("RN%d: WriteBackFull of line %lx, held as S", t.rn, t.addr);
         t.state = WAIT_DATA;
-        rns[t.rn].inFlight.erase(t.txn);
         sendRsp(t.rn, RSP::CompDBIDResp, t.txn, id);
         break;
       case REQ::Evict:
         if (l.dirty == t.rn) fail("RN%d: Evict loses the dirty data of line %lx", t.rn, t.addr);
         l.st[t.rn] = I;
-        rns[t.rn].inFlight.erase(t.txn);
         sendRsp(t.rn, RSP::Comp, t.txn, id);
         t.done = true;
         break;
@@ -355,8 +432,11 @@ class HomeNode {
       Flit f;
       f.set(SNP::src, hn).set(SNP::txn, id).set(SNP::op, t.snpOp).set(SNP::addr, (t.addr | t.ccid << 4) >> 3);
       f.set(SNP::doNotGoToSD, t.snpOp != SNP::SnpOnce && t.snpOp != SNP::SnpCleanShared);
+      f.set(SNP::traceTag, rnd(2));
       bool mayRet = t.snpOp != SNP::SnpCleanShared && t.snpOp != SNP::SnpCleanInvalid;
       f.set(SNP::retToSrc, ret && mayRet);
+      f.set(SNP::ns, t.nsSnoop);
+      t.ret[i] = ret && mayRet;
       ret = false;   // to one RN only
       rns[i].osnp.q.push_back({cycle + rnd(10), f});
       t.wait[i] = 0;
@@ -368,6 +448,20 @@ class HomeNode {
   void startSnoop() {
     if (recent.empty() || txns.size() >= 32) return;
     uint64_t addr = recent[rnd(recent.size())];
+    if (chance(10)) {
+      // The same line with NS = 1, or the line above 4 GiB, or outside of memory: no RN-F may have such a line
+      int id = newID();
+      Txn &t = txns[id];
+      t.since = cycle;
+      t.foreign = true;
+      t.snpOp = SNP::SnpUnique;
+      int v = rnd(3);
+      t.nsSnoop = v == 0;
+      t.addr = v == 1 ? addr | 1ull << (40 + rnd(8)) : v == 2 ? addr & 0xffc0 : addr;
+      snoop(id, t, I);
+      stats["snoops of other lines"]++;
+      return;
+    }
     if (busy.count(addr)) return;
     int id = newID();
     busy[addr] = id;
@@ -383,7 +477,10 @@ class HomeNode {
     if (t.done) return;
     if (t.state == SNOOP && t.wait.empty() && (t.rn < 0 || (t.op != REQ::WriteBackFull && t.op != REQ::Evict))) {
       if (t.rn < 0) {
-        if (t.dirty) memcpy(at(t.addr), t.data, 64);
+        if (t.dirty && !t.foreign) {
+          memcpy(at(t.addr), t.data, 64);
+          written(t.addr, t.corrupt);
+        }
         t.done = true;
         return;
       }
@@ -397,16 +494,23 @@ class HomeNode {
     if (others && t.op == REQ::ReadUnique) fail("line %lx still held after it was invalidated", t.addr);
     if (!t.dirty) memcpy(t.data, at(t.addr), 64);
     int resp = others || (t.op != REQ::ReadUnique && chance(20)) ? Resp::SC : Resp::UC;
-    if (t.dirty && resp == Resp::UC && chance(50)) {
+    if (t.dirty) written(t.addr, t.corrupt);   // the data that a snoop returned, with or without DERR
+    int err = readError(t.addr);
+    if (err == 3) {
+      // NDERR: the requester gets nothing; it must neither write the line back nor give it to a snoop
+      if (t.dirty) memcpy(at(t.addr), t.data, 64);
+      memset(t.data, 0, 64);
+      stats["CompData NDERR"]++;
+    } else if (t.dirty && resp == Resp::UC && !err && chance(50)) {
       resp = Resp::UD_PD;                       // the requester is now responsible for the data
       l.dirty = t.rn;
       memset(at(t.addr), 0xd1, 64);             // and it better not lose it
       stats["CompData_UD_PD"]++;
     } else {
       if (t.dirty) memcpy(at(t.addr), t.data, 64);
-      stats[resp == Resp::UC ? "CompData_UC" : "CompData_SC"]++;
+      stats[err ? "CompData DERR" : resp == Resp::UC ? "CompData_UC" : "CompData_SC"]++;
     }
-    l.st[t.rn] = resp == Resp::SC ? S : U;
+    if (err != 3) l.st[t.rn] = resp == Resp::SC ? S : U;
     recent.push_back(t.addr);
     if (recent.size() > 64) recent.pop_front();
     int src = chance(30) ? (hn + 1 + rnd(100)) % 128 : hn;   // CompData may come from another node (DMT); HomeNID says who is the home
@@ -415,11 +519,10 @@ class HomeNode {
       int beat = k ^ swap;
       Flit f;
       f.set(DAT::tgt, t.rn).set(DAT::src, src).set(DAT::txn, t.txn).set(DAT::homeNID, hn).set(DAT::op, DAT::CompData);
-      f.set(DAT::resp, resp).set(DAT::dbid, id).set(DAT::dataid, beat * 2).set(DAT::be, ~0u);
+      f.set(DAT::resp, resp).set(DAT::dbid, id).set(DAT::dataid, beat * 2).set(DAT::be, ~0u).set(DAT::respErr, err);
       DAT::setData(f, t.data + 32 * beat);
       rns[t.rn].odat.q.push_back({cycle + rnd(10), f});
     }
-    rns[t.rn].inFlight.erase(t.txn);
     t.state = WAIT_ACK;
   }
 };

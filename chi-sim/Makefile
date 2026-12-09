@@ -2,6 +2,7 @@
 #
 #   make CORES=2            build the simulator, build/2/sim
 #   make CORES=2 run        run the coherence test, with SEED=1
+#   make CORES=2 errtest    check how error responses of the Home Node are handled
 #
 # Needs: mill and a JDK (as the rest of rocket-chip), firtool, verilator, and a RISC-V gcc.
 CORES   ?= 1
@@ -37,17 +38,22 @@ $(B)/sim: $(B)/rtl/CHIHarness.sv main.cpp home_node.hpp flit.hpp
 	  +define+PRINTF_COND=0 --top-module CHIHarness -Mdir $(B)/obj -I$(B)/rtl $(B)/rtl/*.sv \
 	  -CFLAGS "-O2 -std=c++20 -DNRN=$(NRN)" main.cpp -o ../sim
 
-$(B)/cohtest.bin: $(wildcard sw/*)
+$(B)/%.bin: sw/%.c sw/start.S sw/lib.c sw/lib.h sw/link.ld
 	@mkdir -p $(B)
 	$(CROSS)gcc -march=rv64gc -mabi=lp64d -mcmodel=medany -O2 -ffreestanding -fno-builtin -fno-common -fno-pic \
-	  -fno-stack-protector -nostdlib -nostartfiles -static -Wall -DNHARTS=$(CORES) $(SWFLAGS) -o $(B)/cohtest.elf \
-	  sw/start.S sw/lib.c sw/cohtest.c -T sw/link.ld -Wl,--build-id=none -lgcc
-	$(CROSS)objcopy -O binary $(B)/cohtest.elf $@
+	  -fno-stack-protector -nostdlib -nostartfiles -static -Wall -DNHARTS=$(CORES) $(SWFLAGS) -o $(B)/$*.elf \
+	  sw/start.S sw/lib.c $< -T sw/link.ld -Wl,--build-id=none -lgcc
+	$(CROSS)objcopy -O binary $(B)/$*.elf $@
 
+# the coherence test
 run: $(B)/sim $(B)/cohtest.bin
 	$(B)/sim -s $(SEED) $(B)/cohtest.bin
+
+# error responses (DERR, NDERR) from the Home Node
+errtest: $(B)/sim $(B)/errtest.bin
+	$(B)/sim -s $(SEED) -o errors=1 $(B)/errtest.bin
 
 clean:
 	rm -rf build
 
-.PHONY: all run clean
+.PHONY: all run errtest clean

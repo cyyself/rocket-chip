@@ -59,6 +59,7 @@ cd chi-sim && make CORES=2 run
 This needs mill, a JDK, firtool, Verilator and a RISC-V gcc, but no spike. The Home Node in `home_node.hpp` makes random use
 of the freedom that CHI allows, such as RetryAck and the choice of snoops, and checks what the RN-Fs send. A run that breaks a
 rule ends with a non-zero exit code. `build/2/sim -s <seed> <image>` runs any bare-metal image that starts at 0x8000_0000.
+`make CORES=2 errtest` checks how NDERR and DERR are handled, with DMA through the last RN-F.
 
 ## Mapping
 
@@ -76,9 +77,20 @@ rule ends with a non-zero exit code. `build/2/sim -s <seed> <image>` runs any ba
 | SnpShared, SnpClean, SnpNotSharedDirty, SnpOnce | toB |
 | SnpUnique, SnpCleanInvalid, SnpMakeInvalid, SnpUniqueStash, SnpMakeInvalidStash | toN |
 | SnpCleanShared | toT |
+| any of them with RetToSrc = 1 | toN |
 
 A ProbeAck becomes SnpResp, and a ProbeAckData SnpRespData with `_PD`. A snoop to a line that the D$ has just released, or to
-one that the last RN-F has for the moment, is answered without a Probe.
+one that the last RN-F has for the moment, is answered without a Probe. So is a snoop with NS = 1 or of an address outside of
+memory: such lines are never requested, and the answer is SnpResp_I.
+
+RetToSrc asks for the data of every copy that the snoopee keeps. A D$ sends no data in the ProbeAck of a clean line, so with
+RetToSrc the D$ gives up its copy: SnpResp_I, or SnpRespData_I_PD if the line was dirty.
+
+| Error | |
+| --- | --- |
+| CompData with NDERR | The line is not given: Grant with `denied` (the D$ does not keep the line, and retries the access), AccessAck(Data) with `denied`. Nothing is written back. |
+| CompData with DERR | Grant or AccessAckData with `corrupt`. A Put that does not overwrite the whole line writes it back with DERR. |
+| `corrupt` in ReleaseData or ProbeAckData | CopyBackWrData or SnpRespData with DERR |
 
 The state machines are explained where they are, in `TLToCHI.scala`. Two points affect other code:
 
@@ -86,7 +98,10 @@ The state machines are explained where they are, in `TLToCHI.scala`. Two points 
   TileLink has no such Grant. The bridge marks it with the D channel's user bit `chi_dirty`, and the D$ installs the line as
   Dirty instead of Trunk. Without CHI the bit does not exist.
 * **No deadlock through write-backs.** Rocket's D$ takes no Probe while it has a Release to send, and CHI does not let a snoop
-  wait for a WriteBackFull. So the bridge accepts an Acquire only when it also has room for the Release of that miss.
+  wait for a WriteBackFull. So the bridge accepts an Acquire only when it also has room for the Release of that miss. A cache
+  flush releases lines without Acquires; then the ReleaseAck of a Release that takes the last free entry waits until an entry
+  is free, and in the meantime the D$ takes no Probe of a line in the same set. So the Home Node has to complete WriteBackFull
+  and Evict without waiting for a snoop of another line.
 
 ## Limitations
 
@@ -96,5 +111,6 @@ The state machines are explained where they are, in `TLToCHI.scala`. Two points 
 * A D$ does not return clean data, even if RetToSrc is set: TileLink's ProbeAck has no data then.
 * Get and Put take a whole line and two CHI requests. ReadOnce and WriteUnique would be cheaper.
 * 8-byte system bus, 64-byte lines, 256-bit CHI data; no DataCheck, Poison or MPAM.
-* Only the blocking D$ (`nMSHRs = 0`).
+* Only the blocking D$ (`nMSHRs = 0`), without tag ECC. Every TileLink client that takes Probes gets an RN-F and has to
+  honour `chi_dirty`; Rocket's blocking D$ is the only one that does.
 * The RN-F never takes its transmit link down, and never leaves the coherency domain.

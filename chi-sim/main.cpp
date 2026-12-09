@@ -6,7 +6,8 @@
 // Devices at the AXI4 ports:
 //   0x6000_0000  exit: write (code << 1 | 1)
 //   0x6010_0000  console: write a character to +4; +8 is always 0 (ready)
-//   0x6020_0000  DMA at the front-end port: +0 source, +8 destination, +16 length, +24 write 1 to start, +32 busy
+//   0x6020_0000  DMA at the front-end port: +0 source, +8 destination, +16 length, +24 write 1 to start, +32 busy,
+//                +40 AXI4 error responses so far, +48 the number of error responses that the program expects at the end
 #include "VCHIHarness.h"
 #include "verilated.h"
 #include "home_node.hpp"
@@ -17,7 +18,7 @@
 #endif
 static VCHIHarness *top;
 
-#define CHANNEL(p) Channel{&top->p##_flitv, &top->p##_lcrdv, &top->p##_flit, sizeof(top->p##_flit)}
+#define CHANNEL(p) Channel{&top->p##_flitv, &top->p##_lcrdv, &top->p##_flit, sizeof(top->p##_flit), &top->p##_flitpend}
 #define PORT(i) Port{CHANNEL(chi_##i##_txreq), CHANNEL(chi_##i##_txrsp), CHANNEL(chi_##i##_txdat),                    \
   CHANNEL(chi_##i##_rxsnp), CHANNEL(chi_##i##_rxrsp), CHANNEL(chi_##i##_rxdat), &top->chi_##i##_txlinkactivereq,      \
   &top->chi_##i##_txlinkactiveack, &top->chi_##i##_rxlinkactivereq, &top->chi_##i##_rxlinkactiveack,                  \
@@ -33,7 +34,7 @@ struct DMA {
   int wLeft = 0;
   uint64_t wAddr = 0;
   bool arFire, awFire, wFire, rFire, bFire, rLast;
-  int rID, bID, errors = 0;
+  int rID, bID, errors = 0, expected = 0;
   uint64_t rData;
 
   void start() {
@@ -133,6 +134,7 @@ struct MMIO {
       case 0x60200008: return dma.dst;
       case 0x60200010: return dma.len;
       case 0x60200020: return dma.busy;
+      case 0x60200028: return dma.errors;
     }
     return 0;
   }
@@ -144,6 +146,7 @@ struct MMIO {
       case 0x60200008: dma.dst = d; break;
       case 0x60200010: dma.len = d; break;
       case 0x60200018: if ((d & 1) && dma.len && !dma.busy) dma.start(); break;
+      case 0x60200030: dma.expected = d; break;
       default: fprintf(stderr, "[sim] write to %lx\n", a);
     }
   }
@@ -196,7 +199,7 @@ int main(int argc, char **argv) {
       std::string s = argv[++i];
       size_t eq = s.find('=');
       std::map<std::string, int *> names{{"retry", &o.retry}, {"snoop", &o.snoop}, {"broadcast", &o.broadcast},
-                                         {"send", &o.send}, {"latency", &o.latency}};
+                                         {"send", &o.send}, {"latency", &o.latency}, {"errors", &o.errors}};
       if (eq == std::string::npos || !names.count(s.substr(0, eq))) { fprintf(stderr, "bad option %s\n", s.c_str()); return 4; }
       *names[s.substr(0, eq)] = atoi(s.c_str() + eq + 1);
     } else if (a[0] == '+') vargs.push_back(argv[i]);
@@ -204,6 +207,7 @@ int main(int argc, char **argv) {
   }
   if (!image) { fprintf(stderr, "usage: %s [-s seed] [-c max_cycles] [-f] [-o option=value]... image.bin\n", argv[0]); return 4; }
   Verilated::commandArgs((int)vargs.size(), vargs.data());
+  Verilated::fatalOnError(false);   // a failed assertion ends the run below (aborting may hang with --threads)
   top = new VCHIHarness;
 
   HomeNode home({PORT(0), PORT(1),
@@ -227,7 +231,7 @@ int main(int argc, char **argv) {
   uint64_t cycle = 0;
   int ret = 0;
   top->reset = 1;
-  for (; !Verilated::gotFinish() && !mmio.exited; cycle++) {
+  for (; !Verilated::gotFinish() && !Verilated::gotError() && !mmio.exited; cycle++) {
     if (maxCycles && cycle >= maxCycles) { fprintf(stderr, "[sim] cycle limit\n"); ret = 124; break; }
     if (cycle == 20) top->reset = 0;
     bool run = cycle > 20;
@@ -239,9 +243,10 @@ int main(int argc, char **argv) {
     top->eval();
   }
   if (mmio.exited) ret = mmio.code;
-  else if (Verilated::gotFinish()) { fprintf(stderr, "[sim] $finish or assertion\n"); ret = 2; }
+  else if (Verilated::gotFinish() || Verilated::gotError()) { fprintf(stderr, "[sim] $finish or assertion\n"); ret = 2; }
   home.report(stderr);
-  if (!ret && (home.errors || dma.errors)) ret = 3;
+  if (dma.errors != dma.expected) fprintf(stderr, "[sim] %d AXI4 error responses, %d expected\n", dma.errors, dma.expected);
+  if (!ret && (home.errors || dma.errors != dma.expected)) ret = 3;
   double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fprintf(stderr, "[sim] seed %u: exit code %d after %lu cycles (%.0f kHz), %lu DMA copies\n", o.seed, ret, cycle, cycle / s / 1e3,
           dma.copies);
