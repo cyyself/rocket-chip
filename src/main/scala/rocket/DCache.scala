@@ -746,6 +746,9 @@ class DCacheModule(outer: DCache) extends HellaCacheModule(outer) {
   if (p(CHIDirtyGrantRequired)) {
     require(edge.bundle.responseFields.exists(_.key == CHIDirtyKey),
       "CHIDirtyGrantRequired is set but the D$ D channel has no chi_dirty field")
+    // An ECC repair of the tags may take the tag write of a refill, which is then lost: harmless for a clean line, not for a
+    // dirty one
+    require(tECC.isInstanceOf[IdentityCode], "CHIDirtyGrantRequired needs a D$ without tag ECC")
   }
   val grantDirty = tl_out.d.bits.user.lift(CHIDirtyKey).getOrElse(false.B)
   val grantCohBase = s2_hit_state.onGrant(s2_req.cmd, tl_out.d.bits.param)
